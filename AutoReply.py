@@ -1,9 +1,9 @@
 # Name: AutoReply
 # Author: @GeassMod
-# Version: 1.1.1
+# Version: 1.2.0
 # Description: Customizable automatic replies for Heroku Userbot.
 
-__version__ = (1, 1, 0)
+__version__ = (1, 2, 0)
 
 # meta developer: @GeassMod
 
@@ -98,7 +98,7 @@ class AutoReplyMod(loader.Module):
             loader.ConfigValue(
                 "ignore_ids",
                 [],
-                "User IDs to ignore",
+                "Blacklist: user IDs that never get replies",
                 validator=loader.validators.Series(
                     loader.validators.Integer()
                 ),
@@ -178,6 +178,36 @@ class AutoReplyMod(loader.Module):
         except Exception:
             pass
 
+    def _is_blacklisted(self, sender_id):
+        """Blacklist always wins, no matter the settings."""
+
+        return sender_id in self.config["ignore_ids"]
+
+    async def _collect_ids(self, message, skip_first=False):
+        """User IDs from args (space/comma separated) or from the reply."""
+
+        raw = utils.get_args_raw(message) or ""
+        tokens = raw.replace(",", " ").split()
+
+        if skip_first and tokens:
+            tokens = tokens[1:]
+
+        ids = []
+
+        for token in tokens:
+            token = token.lstrip("@")
+
+            if token.lstrip("-").isdigit():
+                ids.append(int(token))
+
+        if not ids and message.is_reply:
+            reply = await message.get_reply_message()
+
+            if reply and reply.sender_id:
+                ids.append(reply.sender_id)
+
+        return list(dict.fromkeys(ids))
+
     # -------------------------
     # COMMANDS
     # -------------------------
@@ -244,21 +274,151 @@ class AutoReplyMod(loader.Module):
             + self._render(sender),
         )
 
+    @loader.command(ru_doc="Переключить ответы контактам")
+    async def arcontacts(self, message: Message):
+        """Toggle replies to contacts."""
+
+        if self.config["ignore_contacts"]:
+            self.config["ignore_contacts"] = False
+
+            await utils.answer(
+                message,
+                "🟢 <b>AutoReply теперь отвечает контактам.</b>",
+            )
+        else:
+            self.config["ignore_contacts"] = True
+
+            await utils.answer(
+                message,
+                "🔴 <b>AutoReply больше не отвечает контактам.</b>",
+            )
+
+    @loader.command(ru_doc="Чёрный список: .arblack [add/del] [ID или реплай]")
+    async def arblack(self, message: Message):
+        """Manage the blacklist: .arblack [add/del] [ids|reply]."""
+
+        raw = utils.get_args_raw(message) or ""
+        parts = raw.split()
+        action = parts[0].lower() if parts else ""
+
+        # --- show the list ---
+        if action not in ("add", "del"):
+            blacklist = self.config["ignore_ids"]
+
+            if not blacklist:
+                await utils.answer(
+                    message,
+                    "🖤 <b>Чёрный список пуст.</b>\n\n"
+                    "Добавить: <code>.arblack add</code> реплаем на юзера\n"
+                    "или <code>.arblack add 123456789</code>",
+                )
+                return
+
+            lines = ["🖤 <b>Чёрный список AutoReply</b>\n"]
+
+            for uid in blacklist[:20]:
+                try:
+                    entity = await self.client.get_entity(uid)
+
+                    name = getattr(entity, "first_name", "") or ""
+
+                    if getattr(entity, "last_name", None):
+                        name += " " + entity.last_name
+
+                    username = getattr(entity, "username", None)
+
+                    if username:
+                        name += f" (@{username})"
+                except Exception:
+                    name = "?"
+
+                lines.append(f"• <code>{uid}</code> — {html.escape(name or '?')}")
+
+            if len(blacklist) > 20:
+                lines.append(f"\n... и ещё {len(blacklist) - 20}")
+
+            lines.append(
+                "\nУбрать: <code>.arblack del &lt;ID&gt;</code> "
+                "или реплаем: <code>.arblack del</code>"
+            )
+
+            await utils.answer(message, "\n".join(lines))
+            return
+
+        # --- add / del ---
+        ids = await self._collect_ids(message, skip_first=True)
+
+        if not ids:
+            await utils.answer(
+                message,
+                "❌ Укажи ID или ответь на сообщение юзера.\n\n"
+                "<code>.arblack add 123456789</code>\n"
+                "<code>.arblack del 123456789</code>",
+            )
+            return
+
+        blacklist = list(self.config["ignore_ids"])
+
+        if action == "add":
+            added = [uid for uid in ids if uid not in blacklist]
+
+            if not added:
+                await utils.answer(
+                    message,
+                    "⚠️ <b>Эти юзеры уже в чёрном списке.</b>",
+                )
+                return
+
+            blacklist.extend(added)
+            self.config["ignore_ids"] = blacklist
+
+            shown = ", ".join(f"<code>{uid}</code>" for uid in added)
+
+            await utils.answer(
+                message,
+                f"🖤 <b>В чёрном списке ({len(blacklist)}):</b> {shown}\n"
+                "<i>AutoReply им больше не ответит — никогда.</i>",
+            )
+        else:
+            removed = [uid for uid in ids if uid in blacklist]
+
+            if not removed:
+                await utils.answer(
+                    message,
+                    "⚠️ <b>Этих юзеров и так нет в чёрном списке.</b>",
+                )
+                return
+
+            self.config["ignore_ids"] = [
+                uid for uid in blacklist if uid not in removed
+            ]
+
+            shown = ", ".join(f"<code>{uid}</code>" for uid in removed)
+
+            await utils.answer(
+                message,
+                f"✅ <b>Убрано из чёрного списка ({len(removed)}):</b> {shown}",
+            )
+
     @loader.command(ru_doc="Показать настройки автоответчика")
     async def arstatus(self, message: Message):
         """Show AutoReply status."""
 
         enabled = self.config["enabled"]
+        contacts_on = not self.config["ignore_contacts"]
 
         text = (
             "<b>GEASS MODULES | AutoReply</b>\n\n"
             f"<b>Status:</b> {'🟢 ON' if enabled else '🔴 OFF'}\n"
             f"<b>Private only:</b> {self.config['private_only']}\n"
             f"<b>Groups:</b> {self.config['reply_groups']}\n"
+            f"<b>Reply to contacts:</b> "
+            f"{'🟢 yes' if contacts_on else '🔴 no'}\n"
             f"<b>Delete previous reply:</b> "
             f"{self.config['delete_on_reply']}\n"
-            f"<b>Ignore contacts:</b> {self.config['ignore_contacts']}\n"
             f"<b>Ignore bots:</b> {self.config['ignore_bots']}\n"
+            f"<b>Ignore forwarded:</b> {self.config['ignore_forwarded']}\n"
+            f"<b>Blacklist:</b> {len(self.config['ignore_ids'])} юзеров\n"
             f"<b>Delay:</b> {self.config['delay']} sec.\n"
             f"<b>Cooldown:</b> {self.config['cooldown']} min."
         )
@@ -296,11 +456,6 @@ class AutoReplyMod(loader.Module):
             return
 
         sender_id = sender.id
-
-        if not getattr(message, "message", None):
-            return
-
-        sender_id = message.sender_id
         chat_id = message.chat_id
 
         # Delete the previous automatic reply first.
@@ -308,6 +463,10 @@ class AutoReplyMod(loader.Module):
         await self._delete_previous(message)
 
         if not self.config["enabled"]:
+            return
+
+        # Blacklist always wins — before any other checks.
+        if self._is_blacklisted(sender_id):
             return
 
         # Private / group restrictions.
@@ -327,63 +486,54 @@ class AutoReplyMod(loader.Module):
         ):
             return
 
-        # Ignore blacklist.
-        if sender_id in self.config["ignore_ids"]:
-            return
-
         # Whitelist.
         allowed = self.config["allow_ids"]
 
         if allowed and sender_id not in allowed:
             return
 
+        # Ignore bots.
+        if (
+            self.config["ignore_bots"]
+            and getattr(sender, "bot", False)
+        ):
+            return
+
+        # Ignore contacts.
+        if (
+            self.config["ignore_contacts"]
+            and getattr(sender, "contact", False)
+        ):
+            return
+
+        key = self._make_key(chat_id, sender_id)
+
+        # Cooldown.
+        now = time.time()
+        last_reply = self._cooldowns.get(key, 0)
+
+        cooldown = self.config["cooldown"] * 60
+
+        if cooldown and now - last_reply < cooldown:
+            return
+
+        # Delay.
+        delay = self.config["delay"]
+
+        if delay:
+            await asyncio.sleep(delay)
+
+        # Check settings again after delay.
+        if not self.config["enabled"]:
+            return
+
+        # Build reply.
+        reply = self._render(sender)
+
+        if not reply.strip():
+            return
+
         try:
-            sender = await message.get_sender()
-
-            if not sender:
-                return
-
-            # Ignore bots.
-            if (
-                self.config["ignore_bots"]
-                and getattr(sender, "bot", False)
-            ):
-                return
-
-            # Ignore contacts.
-            if (
-                self.config["ignore_contacts"]
-                and getattr(sender, "contact", False)
-            ):
-                return
-
-            key = self._make_key(chat_id, sender_id)
-
-            # Cooldown.
-            now = time.time()
-            last_reply = self._cooldowns.get(key, 0)
-
-            cooldown = self.config["cooldown"] * 60
-
-            if cooldown and now - last_reply < cooldown:
-                return
-
-            # Delay.
-            delay = self.config["delay"]
-
-            if delay:
-                await asyncio.sleep(delay)
-
-            # Check settings again after delay.
-            if not self.config["enabled"]:
-                return
-
-            # Build reply.
-            reply = self._render(sender)
-
-            if not reply.strip():
-                return
-
             # Send reply.
             sent = await message.reply(reply)
 
